@@ -116,6 +116,30 @@ impl DNSQuestion {
         assert_eq!(vec.pop(), Some(b'\0'));
         unsafe { String::from_utf8_unchecked(vec) }
     }
+    pub fn roll_tags(&mut self, a: *const i8, b: *const i8, c: *const i8) {
+        fn get_tag(q: &mut DNSQuestion, t: *const i8) -> *const i8 {
+            if t.is_null() {
+                return ptr::null();
+            }
+            unsafe { dnsdist_ffi_dnsquestion_get_tag(q.inner, t) }
+        }
+        fn set_tag(q: &mut DNSQuestion, t: *const i8, v: *const i8) {
+            if t.is_null() {
+                return;
+            }
+            if v.is_null() {
+                unsafe { dnsdist_ffi_dnsquestion_unset_tag(q.inner, t) };
+            } else {
+                unsafe { dnsdist_ffi_dnsquestion_set_tag(q.inner, t, v) };
+            }
+        }
+        let vala = get_tag(self, a);
+        let valb = get_tag(self, b);
+        let valc = get_tag(self, c);
+        set_tag(self, a, valc);
+        set_tag(self, b, vala);
+        set_tag(self, c, valb);
+    }
 }
 
 #[derive(Debug)]

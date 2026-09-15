@@ -163,3 +163,13 @@ pub unsafe extern "C" fn ruder_commit_to_nftset(
         .inspect_err(|err| eprintln!("Failed to commit to nftset: {err}"))
         .is_err()
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ruder_rolling_tags(
+    mut q: DNSQuestion,
+    a: *const i8,
+    b: *const i8,
+    c: *const i8,
+) {
+    q.roll_tags(a, b, c);
+}
