@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 use netlink_sys::{Socket, SocketAddr, protocols::NETLINK_NETFILTER};
 use nftnl_sys as nftnl;
 
-// 64 elements, each at most 300 bytes (key, timeout, userdata and attributes),
+// 64 elements, each at most 320 bytes (key, timeout, expiration, userdata and attributes),
 // fit below both the 16-bit nested attribute limit and this message buffer.
 const ELEMENTS_PER_MESSAGE: usize = 64;
 const MESSAGE_BUFFER_SIZE: usize = 32 * 1024;
@@ -179,7 +179,12 @@ impl Set {
                 }
             }
             if let Some(ms) = timeout_ms {
-                nftnl::nftnl_set_elem_set_u64(element, nftnl::NFTNL_SET_ELEM_TIMEOUT as u16, ms);
+                // Expiration makes the kernel (6.10+) refresh an existing element's
+                // remaining lifetime; NLM_F_CREATE without NLM_F_EXCL turns the add
+                // into an update instead of failing with EEXIST.
+                for attr in [nftnl::NFTNL_SET_ELEM_TIMEOUT, nftnl::NFTNL_SET_ELEM_EXPIRATION] {
+                    nftnl::nftnl_set_elem_set_u64(element, attr as u16, ms);
+                }
             }
         }
         Ok(())
@@ -458,8 +463,12 @@ mod tests {
         nft(&["delete set inet pdnsmos_test v6"]);
         nft(&["add set inet pdnsmos_test v6 { type ipv6_addr; }"]);
 
+        // An existing element close to expiry must get its full timeout back.
+        nft(&["add element inet pdnsmos_test v4 { 192.0.2.1 timeout 1m30s expires 10s }"]);
         target.run(addresses.clone(), b"example.test").unwrap();
         target.run(addresses, b"example.test").unwrap();
+        let v4 = nft(&["list set inet pdnsmos_test v4"]);
+        assert!(v4.contains("192.0.2.1 timeout 1m30s expires 1m"), "{v4}");
         let v4 = nft(&["list set inet pdnsmos_test v4"]);
         let v6 = nft(&["list set inet pdnsmos_test v6"]);
         assert!(v4.contains("192.0.2.1 timeout 1m30s"), "{v4}");
