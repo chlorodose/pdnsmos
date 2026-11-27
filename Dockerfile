@@ -1,13 +1,9 @@
 FROM docker.io/library/rust:slim as builder-rs
+RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libmnl-dev libnftnl-dev && rm -rf /var/lib/apt/lists/*
 COPY src /work/src
 COPY Cargo.toml Cargo.lock /work/
 WORKDIR /work
-RUN cargo build --release --target-dir .
-
-FROM docker.io/library/golang as builder-go
-COPY nftsetd /work
-WORKDIR /work
-RUN go build .
+RUN cargo build --locked --release --target-dir .
 
 FROM ghcr.io/sagernet/sing-box as sing-box
 RUN apk add --no-cache wget jq && mkdir -p /work
@@ -34,13 +30,13 @@ RUN echo 'regexp:^cache[0-9]+-tyo3\.steamcontent\.com$' >> /geosite/steam@cn.txt
 
 FROM docker.io/powerdns/dnsdist-21
 USER root
+RUN apt-get update && apt-get install -y --no-install-recommends libnftnl11 && rm -rf /var/lib/apt/lists/*
 RUN mkdir -p /app/c /app/lua
 WORKDIR /app
 COPY --from=exporter /geoip /geoip
 COPY --from=exporter /geosite /geosite
 
 COPY --from=builder-rs /work/release/*.so /app/c/
-COPY --from=builder-go /work/nftsetd /app/nftsetd
 COPY lua/*.lua /app/lua/
 
 COPY entry.sh /entry.sh

@@ -36,7 +36,12 @@ if IsFFIEnv == nil then
             string.format("GeoIPRule(%q)",
                 "/geoip/" .. path)))
     end
+    local nftsetCapabilityRequested = false
     M.NftsetResponseAction = function(expr, containue)
+        if not nftsetCapabilityRequested then
+            addCapabilitiesToRetain("CAP_NET_ADMIN")
+            nftsetCapabilityRequested = true
+        end
         return LuaFFIPerThreadResponseAction(
             wrapper(string.format("NftsetResponseAction(%q, %s)", expr, containue)))
     end
@@ -55,7 +60,8 @@ else
         void *ruder_load_ip_rule(const char *path);
         bool ruder_match_query_for_ip_rule(dnsdist_ffi_dnsquestion_t* ptr, void *rule);
         void *ruder_load_nftset_target(const char *expr);
-        bool ruder_commit_to_nftset(dnsdist_ffi_dnsquestion_t* ptr, void *nftset_target, bool reconnect);
+        void ruder_free_nftset_target(void *nftset_target);
+        bool ruder_commit_to_nftset(dnsdist_ffi_dnsquestion_t* ptr, void *nftset_target);
         void ruder_rolling_tags(dnsdist_ffi_dnsquestion_t* ptr, const char *a, const char *b, const char *c);
     ]])
 
@@ -102,12 +108,12 @@ else
             ret = DNSResponseAction.None
         end
         local target = lib.ruder_load_nftset_target(expr)
-        local last = false
-        if target == ffi.NULL then error("cannot build nftset expr") end
+        if target == ffi.NULL then
+            return function() return DNSResponseAction.Drop end
+        end
+        ffi.gc(target, function(ptr) lib.ruder_free_nftset_target(ptr) end)
         return function(ptr)
-            last = lib.ruder_commit_to_nftset(ptr, target, last)
-            if last then
-                io.stderr:write("fail to commit to nftset")
+            if lib.ruder_commit_to_nftset(ptr, target) then
                 return DNSResponseAction.Drop
             end
             return ret

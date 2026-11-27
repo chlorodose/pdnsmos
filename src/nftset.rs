@@ -1,70 +1,472 @@
-use std::{
-    io::{self, Read, Write},
-    mem::swap,
-    net::IpAddr,
-    os::unix::net::UnixStream,
-};
+mod duration;
+
+use std::{ffi::CString, io, net::IpAddr, os::fd::AsRawFd, ptr::NonNull};
+
+use anyhow::{Context, Result, bail, ensure};
+use netlink_sys::{Socket, SocketAddr, protocols::NETLINK_NETFILTER};
+use nftnl_sys as nftnl;
+
+// 64 elements, each at most 300 bytes (key, timeout, userdata and attributes),
+// fit below both the 16-bit nested attribute limit and this message buffer.
+const ELEMENTS_PER_MESSAGE: usize = 64;
+const MESSAGE_BUFFER_SIZE: usize = 32 * 1024;
+const NFT_MSG_NEWSET: u16 = ((libc::NFNL_SUBSYS_NFTABLES << 8) | libc::NFT_MSG_NEWSET) as u16;
+
+#[repr(align(4))]
+struct MessageBuffer([u8; MESSAGE_BUFFER_SIZE]);
+
+impl MessageBuffer {
+    fn new() -> Self {
+        Self([0; MESSAGE_BUFFER_SIZE])
+    }
+
+    fn message(&self) -> &[u8] {
+        let len = u32::from_ne_bytes(self.0[..4].try_into().unwrap()) as usize;
+        &self.0[..len.next_multiple_of(4)]
+    }
+}
+
+struct SetName {
+    family: u16,
+    table: CString,
+    name: CString,
+}
+
+impl SetName {
+    fn parse(expr: &str) -> Result<Self> {
+        let [family, table, name] = expr.split(',').collect::<Vec<_>>()[..] else {
+            bail!("expected family,table,set");
+        };
+        let family = match family {
+            "inet" => libc::NFPROTO_INET,
+            "ip" => libc::NFPROTO_IPV4,
+            "ip6" => libc::NFPROTO_IPV6,
+            "bridge" => libc::NFPROTO_BRIDGE,
+            "arp" => libc::NFPROTO_ARP,
+            "netdev" => libc::NFPROTO_NETDEV,
+            _ => bail!("unsupported nftables family {family:?}"),
+        };
+        ensure!(
+            !table.is_empty() && table.len() < libc::NFT_TABLE_MAXNAMELEN as usize,
+            "invalid nftables table name"
+        );
+        ensure!(
+            !name.is_empty() && name.len() < libc::NFT_SET_MAXNAMELEN as usize,
+            "invalid nftables set name"
+        );
+        Ok(Self {
+            family: family as u16,
+            table: CString::new(table)?,
+            name: CString::new(name)?,
+        })
+    }
+
+    fn lookup(&self, netlink: &Netlink) -> Result<u32> {
+        let set = Set::named(self)?;
+        let mut buffer = MessageBuffer::new();
+        // SAFETY: the aligned buffer has space for the header and the bounded names.
+        unsafe {
+            let header = nftnl::nftnl_nlmsg_build_hdr(
+                buffer.0.as_mut_ptr().cast(),
+                libc::NFT_MSG_GETSET as u16,
+                self.family,
+                libc::NLM_F_ACK as u16,
+                1,
+            );
+            nftnl::nftnl_set_nlmsg_build_payload(header, set.0.as_ptr());
+        }
+        let mut flags = None;
+        netlink.exchange(buffer.message(), 1..2, |kind, message| {
+            ensure!(
+                kind == NFT_MSG_NEWSET && message.len() >= size_of::<libc::nlmsghdr>() + 4,
+                "expected an nftables set reply"
+            );
+            let reply = Set::new()?;
+            // SAFETY: exchange yields aligned, length-checked messages from the kernel.
+            let result =
+                unsafe { nftnl::nftnl_set_nlmsg_parse(message.as_ptr().cast(), reply.0.as_ptr()) };
+            ensure!(result == 0, "could not parse nftables set reply");
+            flags = Some(unsafe {
+                nftnl::nftnl_set_get_u32(reply.0.as_ptr(), nftnl::NFTNL_SET_FLAGS as u16)
+            });
+            Ok(())
+        })?;
+        flags.context("missing nftables set reply")
+    }
+
+    fn append_elements<const N: usize>(
+        &self,
+        addresses: &[[u8; N]],
+        timeout_ms: Option<u64>,
+        userdata: &[u8],
+        batch: &mut Vec<u8>,
+        seq: &mut u32,
+    ) -> Result<()> {
+        let mut buffer = MessageBuffer::new();
+        for addresses in addresses.chunks(ELEMENTS_PER_MESSAGE) {
+            let set = Set::named(self)?;
+            for key in addresses {
+                set.add(key, timeout_ms, userdata)?;
+            }
+            // SAFETY: the aligned buffer fits the bounded names and element list.
+            unsafe {
+                let header = nftnl::nftnl_nlmsg_build_hdr(
+                    buffer.0.as_mut_ptr().cast(),
+                    libc::NFT_MSG_NEWSETELEM as u16,
+                    self.family,
+                    (libc::NLM_F_CREATE | libc::NLM_F_ACK) as u16,
+                    *seq,
+                );
+                nftnl::nftnl_set_elems_nlmsg_build_payload(header, set.0.as_ptr());
+            }
+            batch.extend_from_slice(buffer.message());
+            *seq += 1;
+        }
+        Ok(())
+    }
+}
+
+struct Set(NonNull<nftnl::nftnl_set>);
+
+impl Set {
+    fn new() -> Result<Self> {
+        Ok(Self(
+            NonNull::new(unsafe { nftnl::nftnl_set_alloc() })
+                .context("could not allocate libnftnl set")?,
+        ))
+    }
+
+    fn named(name: &SetName) -> Result<Self> {
+        let set = Self::new()?;
+        // SAFETY: the set and C strings are live. libnftnl copies both names.
+        unsafe {
+            let set = set.0.as_ptr();
+            nftnl::nftnl_set_set_u32(set, nftnl::NFTNL_SET_FAMILY as u16, name.family.into());
+            for (attr, value) in [
+                (nftnl::NFTNL_SET_TABLE, &name.table),
+                (nftnl::NFTNL_SET_NAME, &name.name),
+            ] {
+                ensure!(
+                    nftnl::nftnl_set_set_str(set, attr as u16, value.as_ptr()) == 0,
+                    "could not allocate libnftnl set name"
+                );
+            }
+        }
+        Ok(set)
+    }
+
+    fn add(&self, key: &[u8], timeout_ms: Option<u64>, userdata: &[u8]) -> Result<()> {
+        let element = NonNull::new(unsafe { nftnl::nftnl_set_elem_alloc() })
+            .context("could not allocate libnftnl set element")?;
+        // SAFETY: set takes ownership of the element and libnftnl copies the attributes.
+        unsafe {
+            let element = element.as_ptr();
+            nftnl::nftnl_set_elem_add(self.0.as_ptr(), element);
+            for (attr, value) in [
+                (nftnl::NFTNL_SET_ELEM_KEY, key),
+                (nftnl::NFTNL_SET_ELEM_USERDATA, userdata),
+            ] {
+                if !value.is_empty() {
+                    ensure!(
+                        nftnl::nftnl_set_elem_set(
+                            element,
+                            attr as u16,
+                            value.as_ptr().cast(),
+                            value.len() as u32,
+                        ) == 0,
+                        "could not set libnftnl element attribute {attr}"
+                    );
+                }
+            }
+            if let Some(ms) = timeout_ms {
+                nftnl::nftnl_set_elem_set_u64(element, nftnl::NFTNL_SET_ELEM_TIMEOUT as u16, ms);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Set {
+    fn drop(&mut self) {
+        unsafe { nftnl::nftnl_set_free(self.0.as_ptr()) };
+    }
+}
+
+struct Netlink {
+    socket: Socket,
+    port: u32,
+}
+
+impl Netlink {
+    fn open() -> Result<Self> {
+        let mut socket = Socket::new(NETLINK_NETFILTER)?;
+        let port = socket.bind_auto()?.port_number();
+        socket.connect(&SocketAddr::new(0, 0))?;
+        let timeout = libc::timeval {
+            tv_sec: 2,
+            tv_usec: 0,
+        };
+        // SAFETY: the socket is live and timeout is a timeval as required by SO_RCVTIMEO.
+        let result = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                (&raw const timeout).cast(),
+                size_of::<libc::timeval>() as libc::socklen_t,
+            )
+        };
+        if result < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(Self { socket, port })
+    }
+
+    fn exchange(
+        &self,
+        request: &[u8],
+        mut acks: std::ops::Range<u32>,
+        mut on_reply: impl FnMut(u16, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(
+            self.socket.send(request, 0)? == request.len(),
+            "short netlink send"
+        );
+        let mut receive = MessageBuffer::new();
+        while !acks.is_empty() {
+            let (len, sender) = match self
+                .socket
+                .recv_from(&mut &mut receive.0[..], libc::MSG_TRUNC)
+            {
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
+            ensure!(
+                sender.port_number() == 0,
+                "netlink reply did not come from the kernel"
+            );
+            ensure!(
+                len != 0 && len <= receive.0.len(),
+                "invalid netlink datagram length"
+            );
+            let mut messages = &receive.0[..len];
+            while !messages.is_empty() {
+                let header_len = size_of::<libc::nlmsghdr>();
+                ensure!(messages.len() >= header_len, "short netlink header");
+                // SAFETY: the buffer is aligned, every offset is padded and the header fits.
+                let header = unsafe { &*messages.as_ptr().cast::<libc::nlmsghdr>() };
+                let len = header.nlmsg_len as usize;
+                let aligned_len = len.next_multiple_of(4);
+                ensure!(
+                    len >= header_len
+                        && aligned_len <= messages.len()
+                        && header.nlmsg_pid == self.port,
+                    "invalid netlink message"
+                );
+                if header.nlmsg_type == libc::NLMSG_ERROR as u16 {
+                    ensure!(len >= header_len + 4, "short netlink error");
+                    let errno = i32::from_ne_bytes(messages[header_len..][..4].try_into()?);
+                    // Batch framing messages can report errors even without NLM_F_ACK.
+                    if errno != 0 {
+                        return Err(io::Error::from_raw_os_error(-errno).into());
+                    }
+                    ensure!(
+                        Some(header.nlmsg_seq) == acks.next(),
+                        "unexpected netlink ACK"
+                    );
+                } else {
+                    ensure!(
+                        header.nlmsg_seq == acks.start,
+                        "unexpected netlink reply sequence"
+                    );
+                    on_reply(header.nlmsg_type, &messages[..len])?;
+                }
+                messages = &messages[aligned_len..];
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Connection {
+    netlink: Netlink,
+    v4_timeout: Option<u64>,
+    v6_timeout: Option<u64>,
+}
 
 pub struct NftTarget {
-    conn: UnixStream,
-    expr: String,
+    v4: SetName,
+    v6: SetName,
+    timeout_ms: Option<u64>,
     comment: bool,
+    connection: Option<Connection>,
 }
+
 impl NftTarget {
-    pub fn new(expr: &str) -> Result<Self, anyhow::Error> {
+    pub fn new(expr: &str) -> Result<Self> {
         let (comment, expr) = match expr.strip_prefix("comment:") {
             Some(expr) => (true, expr),
             None => (false, expr),
         };
-        let mut conn = UnixStream::connect("/run/nftsetd/nftsetd.sock")?;
-        conn.write_all(expr.as_bytes())?;
-        conn.write_all(b"\0")?;
+        let [timeout, v4, v6] = expr.split(':').collect::<Vec<_>>()[..] else {
+            bail!("expected [comment:]timeout:family,table,set4:family,table,set6");
+        };
+        let timeout = duration::parse(timeout)
+            .with_context(|| format!("invalid nftables timeout {timeout:?}"))?;
         Ok(Self {
-            conn,
-            expr: expr.to_owned(),
+            v4: SetName::parse(v4).context("invalid IPv4 set")?,
+            v6: SetName::parse(v6).context("invalid IPv6 set")?,
+            timeout_ms: (timeout != 0).then_some((timeout / 1_000_000) as u64),
             comment,
+            connection: None,
         })
     }
-    pub fn reconnect(&mut self) -> Result<(), anyhow::Error> {
-        let mut conn = UnixStream::connect("/run/nftsetd/nftsetd.sock")?;
-        conn.write_all(self.expr.as_bytes())?;
-        conn.write_all(b"\0")?;
-        swap(&mut self.conn, &mut conn);
+
+    fn connect(&self) -> Result<Connection> {
+        let netlink = Netlink::open().context("opening netfilter netlink socket")?;
+        let v4_flags = self.v4.lookup(&netlink).context("looking up IPv4 set")?;
+        let v6_flags = self.v6.lookup(&netlink).context("looking up IPv6 set")?;
+        let timeout = |flags| {
+            self.timeout_ms
+                .filter(|_| flags & libc::NFT_SET_TIMEOUT as u32 != 0)
+        };
+        Ok(Connection {
+            netlink,
+            v4_timeout: timeout(v4_flags),
+            v6_timeout: timeout(v6_flags),
+        })
+    }
+
+    pub fn uses_comment(&self) -> bool {
+        self.comment
+    }
+
+    pub fn run(&mut self, addresses: impl Iterator<Item = IpAddr>, comment: &[u8]) -> Result<()> {
+        // Discard the socket and cached set attributes on failure. The next response
+        // starts with a clean socket and re-reads both sets.
+        let conn = match self.connection.take() {
+            Some(conn) => conn,
+            None => self.connect()?,
+        };
+        let mut v4 = Vec::new();
+        let mut v6 = Vec::new();
+        for addr in addresses {
+            match addr {
+                IpAddr::V4(ip) => v4.push(ip.octets()),
+                IpAddr::V6(ip) => v6.push(ip.octets()),
+            }
+        }
+        if !v4.is_empty() || !v6.is_empty() {
+            self.commit(&conn, &v4, &v6, comment)?;
+        }
+        self.connection = Some(conn);
         Ok(())
     }
-    pub fn run(
-        &mut self,
-        iter: impl Iterator<Item = IpAddr>,
-        comment: &str,
-    ) -> Result<(), anyhow::Error> {
-        self.conn.write_all(b"\x01")?;
-        if self.comment {
-            self.conn.write_all(comment.as_bytes())?;
+
+    fn commit(
+        &self,
+        conn: &Connection,
+        v4: &[[u8; 4]],
+        v6: &[[u8; 16]],
+        comment: &[u8],
+    ) -> Result<()> {
+        let mut userdata = Vec::new();
+        if self.comment && !comment.is_empty() {
+            ensure!(
+                comment.len() + 3 <= libc::NFT_USERDATA_MAXLEN as usize && !comment.contains(&0),
+                "invalid nftables element comment"
+            );
+            // libnftnl userdata TLV: type, length including the terminating NUL, string.
+            userdata.extend([
+                nftnl::NFTNL_UDATA_SET_ELEM_COMMENT as u8,
+                (comment.len() + 1) as u8,
+            ]);
+            userdata.extend_from_slice(comment);
+            userdata.push(0);
         }
-        self.conn.write_all(b"\0")?;
-        for addr in iter {
-            match addr {
-                IpAddr::V4(ipv4_addr) => {
-                    self.conn.write_all(b"\x04")?;
-                    self.conn.write_all(ipv4_addr.octets().as_slice())?;
-                }
-                IpAddr::V6(ipv6_addr) => {
-                    self.conn.write_all(b"\x06")?;
-                    self.conn.write_all(ipv6_addr.octets().as_slice())?;
-                }
-            }
+
+        let mut batch = Vec::new();
+        let mut buffer = MessageBuffer::new();
+        unsafe { nftnl::nftnl_batch_begin(buffer.0.as_mut_ptr().cast(), 1) };
+        batch.extend_from_slice(buffer.message());
+        let mut seq = 2;
+        self.v4
+            .append_elements(v4, conn.v4_timeout, &userdata, &mut batch, &mut seq)?;
+        self.v6
+            .append_elements(v6, conn.v6_timeout, &userdata, &mut batch, &mut seq)?;
+        unsafe { nftnl::nftnl_batch_end(buffer.0.as_mut_ptr().cast(), seq) };
+        batch.extend_from_slice(buffer.message());
+
+        // Only element messages request ACKs. Older kernels do not ACK batch framing.
+        conn.netlink
+            .exchange(&batch, 2..seq, |_, _| {
+                bail!("unexpected reply to nftables element update")
+            })
+            .context("committing nftables set elements")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn accepts_existing_target_syntax() {
+        for expr in [
+            "comment:1h30.5s:inet,geomark,geosite_cn4:inet,geomark,geosite_cn6",
+            "0:ip,filter,targets:ip6,filter,targets",
+        ] {
+            assert!(NftTarget::new(expr).is_ok(), "{expr}");
         }
-        self.conn.write_all(b"\0")?;
-        let mut buf = [0u8; 4];
-        self.conn.read_exact(&mut buf)?;
-        let code = i32::from_be_bytes(buf);
-        if code == 0 {
-            Ok(())
-        } else {
-            unsafe {
-                libc::__errno_location().write(code);
-            }
-            Err(io::Error::last_os_error().into())
-        }
+        assert!(NftTarget::new("3d:inet,geomark,v4:inet,geomark,v6").is_err());
+    }
+
+    #[test]
+    fn matches_go_duration_rounding_at_millisecond_boundary() {
+        let expr = "0.9999999999999999ms:inet,geomark,v4:inet,geomark,v6";
+        assert_eq!(NftTarget::new(expr).unwrap().timeout_ms, Some(1));
+    }
+
+    fn nft(args: &[&str]) -> String {
+        let output = Command::new(std::env::var_os("NFT").unwrap_or_else(|| "nft".into()))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "nft {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    #[test]
+    #[ignore = "run in a disposable network namespace with nft and CAP_NET_ADMIN"]
+    fn commits_both_families_and_recovers_from_a_rejected_batch() {
+        nft(&["add table inet pdnsmos_test"]);
+        nft(&["add set inet pdnsmos_test v4 { type ipv4_addr; flags timeout; timeout 2m; }"]);
+        nft(&["add set inet pdnsmos_test v6 { type ipv4_addr; }"]);
+        let mut target =
+            NftTarget::new("comment:1m30s:inet,pdnsmos_test,v4:inet,pdnsmos_test,v6").unwrap();
+        let addresses = (1..=65)
+            .map(|octet| IpAddr::from([192, 0, 2, octet]))
+            .chain(["2001:db8::1".parse().unwrap()]);
+
+        assert!(target.run(addresses.clone(), b"example.test").is_err());
+        assert!(!nft(&["list set inet pdnsmos_test v4"]).contains("192.0.2.1"));
+        nft(&["delete set inet pdnsmos_test v6"]);
+        nft(&["add set inet pdnsmos_test v6 { type ipv6_addr; }"]);
+
+        target.run(addresses.clone(), b"example.test").unwrap();
+        target.run(addresses, b"example.test").unwrap();
+        let v4 = nft(&["list set inet pdnsmos_test v4"]);
+        let v6 = nft(&["list set inet pdnsmos_test v6"]);
+        assert!(v4.contains("192.0.2.1 timeout 1m30s"), "{v4}");
+        assert!(v4.contains("192.0.2.65 timeout 1m30s"), "{v4}");
+        assert!(v6.contains("2001:db8::1 comment"), "{v6}");
+        assert!(v4.contains("comment \"example.test\""), "{v4}");
+        assert!(v6.contains("comment \"example.test\""), "{v6}");
+        nft(&["delete table inet pdnsmos_test"]);
     }
 }

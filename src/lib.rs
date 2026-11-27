@@ -1,9 +1,8 @@
 use std::{
     collections::BTreeMap,
-    ffi::{CStr, CString},
+    ffi::{CStr, c_char},
     fs::File,
     io::BufReader,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::PathBuf,
     ptr,
     str::FromStr,
@@ -119,48 +118,44 @@ pub unsafe extern "C" fn ruder_match_query_for_ip_rule(
         .is_some()
 }
 
+/// # Safety
+/// `expr` must point to a valid NUL-terminated string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ruder_load_nftset_target(expr: *const i8) -> *mut NftTarget {
-    unsafe {
-        let s = CStr::from_ptr(expr).to_str().unwrap();
-        let Ok(target) =
-            NftTarget::new(s).inspect_err(|err| eprintln!("Failed to parse nftset expr {err}"))
-        else {
-            return ptr::null_mut();
-        };
-        Box::into_raw(Box::new(target))
+pub unsafe extern "C" fn ruder_load_nftset_target(expr: *const c_char) -> *mut NftTarget {
+    let result = unsafe { CStr::from_ptr(expr) }
+        .to_str()
+        .map_err(anyhow::Error::from)
+        .and_then(NftTarget::new);
+    let Ok(target) = result.inspect_err(|err| eprintln!("Failed to parse nftset target: {err:#}"))
+    else {
+        return ptr::null_mut();
+    };
+    Box::into_raw(Box::new(target))
+}
+
+/// # Safety
+/// A non-null `target` must be an owned handle from `ruder_load_nftset_target`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ruder_free_nftset_target(target: *mut NftTarget) {
+    if !target.is_null() {
+        drop(unsafe { Box::from_raw(target) });
     }
 }
 
+/// # Safety
+/// `q` must be a live dnsdist question. `target` must be a live, exclusively used target handle.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ruder_commit_to_nftset(
-    q: DNSQuestion,
-    target: *mut NftTarget,
-    reconnect: bool,
-) -> bool {
-    let target: &'static mut NftTarget = unsafe { &mut *target };
-    if reconnect {
-        if target
-            .reconnect()
-            .inspect_err(|err| eprintln!("Failed to connect to nftsetd: {err}"))
-            .is_err()
-        {
-            return true;
-        }
-    }
-    let name = &q.get_qname_full()[1..];
+pub unsafe extern "C" fn ruder_commit_to_nftset(q: DNSQuestion, target: *mut NftTarget) -> bool {
+    let target = unsafe { &mut *target };
+    let name = target.uses_comment().then(|| q.get_qname_dotted());
+    let comment = name
+        .as_deref()
+        .and_then(|name| name.strip_prefix(b"."))
+        .unwrap_or_default();
     let pack = Packet::new(q);
-    let addrs = pack.records().filter_map(|record| {
-        let buf = record.content();
-        Some(match record.record_type() {
-            dnsdist::QType::A => IpAddr::from(Ipv4Addr::from_octets(*buf.as_array().unwrap())),
-            dnsdist::QType::AAAA => IpAddr::from(Ipv6Addr::from_octets(*buf.as_array().unwrap())),
-            _ => return None,
-        })
-    });
     target
-        .run(addrs, name)
-        .inspect_err(|err| eprintln!("Failed to commit to nftset: {err}"))
+        .run(pack.records().filter_map(|record| record.as_ip()), comment)
+        .inspect_err(|err| eprintln!("Failed to commit to nftset: {err:#}"))
         .is_err()
 }
 

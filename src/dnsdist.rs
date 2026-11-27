@@ -14,7 +14,7 @@ mod ffi {
 }
 use std::{
     mem::transmute,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::IpAddr,
     ptr::{self, NonNull},
     slice, str,
 };
@@ -101,6 +101,11 @@ pub struct DNSQuestion {
 }
 impl DNSQuestion {
     pub fn get_qname_full(&self) -> String {
+        String::from_utf8(self.get_qname_dotted())
+            .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+    }
+
+    pub fn get_qname_dotted(&self) -> Vec<u8> {
         let mut ptr = ptr::null();
         let mut len = 0;
         unsafe { dnsdist_ffi_dnsquestion_get_qname_raw(self.inner, &raw mut ptr, &raw mut len) };
@@ -114,7 +119,7 @@ impl DNSQuestion {
         }
         assert_eq!(idx, len - 1);
         assert_eq!(vec.pop(), Some(b'\0'));
-        unsafe { String::from_utf8_unchecked(vec) }
+        vec
     }
     pub fn roll_tags(&mut self, a: *const i8, b: *const i8, c: *const i8) {
         fn get_tag(q: &mut DNSQuestion, t: *const i8) -> *const i8 {
@@ -214,13 +219,8 @@ impl Packet {
     }
 
     /// Get a record's type at the given index
-    pub fn get_record_type(&self, idx: usize) -> QType {
-        unsafe {
-            transmute(dnsdist_ffi_dnspacket_get_record_type(
-                self.ptr.as_ptr(),
-                idx,
-            ))
-        }
+    pub fn get_record_type(&self, idx: usize) -> u16 {
+        unsafe { dnsdist_ffi_dnspacket_get_record_type(self.ptr.as_ptr(), idx) }
     }
 
     /// Get a record's TTL at the given index
@@ -324,7 +324,7 @@ impl<'a> Record<'a> {
     }
 
     /// Get the record type
-    pub fn record_type(&self) -> QType {
+    pub fn record_type(&self) -> u16 {
         self.packet.get_record_type(self.index)
     }
 
@@ -342,7 +342,7 @@ impl<'a> Record<'a> {
     }
 
     pub fn as_cname(&self) -> Option<String> {
-        if self.record_type() != QType::CNAME {
+        if self.record_type() != QType::CNAME as u16 {
             return None;
         }
         Some(self.packet.parse_cname_record(self.index))
@@ -350,8 +350,8 @@ impl<'a> Record<'a> {
 
     pub fn as_ip(&self) -> Option<IpAddr> {
         Some(match self.record_type() {
-            QType::A => IpAddr::V4(Ipv4Addr::from_octets(*self.content().as_array().unwrap())),
-            QType::AAAA => IpAddr::V6(Ipv6Addr::from_octets(*self.content().as_array().unwrap())),
+            kind if kind == QType::A as u16 => IpAddr::V4((*self.content().as_array()?).into()),
+            kind if kind == QType::AAAA as u16 => IpAddr::V6((*self.content().as_array()?).into()),
             _ => return None,
         })
     }
